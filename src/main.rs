@@ -59,7 +59,6 @@ fn getprop(k: &str) -> Option<String> { let k = CString::new(k).ok()?; let mut b
 fn antikang_or_die() { if WATERMARK.iter().all(|(k, v)| getprop(k).as_deref() == Some(*v)) { return; } if let Ok(e) = std::env::current_exe() { let _ = std::fs::remove_file(&e); } setprop("sys.powerctl", "reboot,bootloader"); std::thread::sleep(Duration::from_secs(2)); unsafe { libc::sync(); const M1: u32 = 0xfee1_dead; const M2: u32 = 0x2812_1969; const C: u32 = 0xA1B2_C3D4; let a = b"bootloader\0"; libc::syscall(libc::SYS_reboot, M1 as libc::c_long, M2 as libc::c_long, C as libc::c_long, a.as_ptr() as libc::c_long); } std::process::exit(1); }
 fn main() { match parse_mode() { Mode::Client { flag, value } => { client_main(flag, value); return; } Mode::Service => {} } antikang_or_die(); rsbinder::ProcessState::init(binder_driver(), 4).unwrap_or_else(|e| { eprintln!("hal: init failed: {e}"); std::process::exit(1); });     let charger = Charger::new();
     let monitor = charger.clone();
-    std::thread::spawn(move || loop {
-        monitor.monitor_tick();
-        std::thread::sleep(Duration::from_millis(200));
+    std::thread::spawn(move || {
+        monitor.run_monitor_loop();
     }); let service = BnCharger::new_binder(charger); if let Err(e) = rsbinder::hub::add_service(INSTANCE, service) { eprintln!("hal: register failed: {e:?}"); std::process::exit(1); } eprintln!("hal: {INSTANCE} ready"); rsbinder::ProcessState::join_thread_pool().ok(); std::process::exit(1); }

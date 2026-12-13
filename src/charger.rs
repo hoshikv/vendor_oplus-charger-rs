@@ -7,7 +7,7 @@
 #![allow(non_snake_case)]
 
 use std::fs;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn hook_log(_msg: &str) {}
@@ -212,6 +212,7 @@ pub struct Charger {
     chg_up_limit_value: Arc<Mutex<String>>,
     charge_limit_active: Arc<Mutex<bool>>,
     last_resume: Arc<Mutex<Option<Instant>>>,
+    monitor_signal: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl Charger {
@@ -235,6 +236,15 @@ impl Charger {
             chg_up_limit_value: Arc::new(Mutex::new("90".into())),
             charge_limit_active: Arc::new(Mutex::new(false)),
             last_resume: Arc::new(Mutex::new(None)),
+            monitor_signal: Arc::new((Mutex::new(0), Condvar::new())),
+        }
+    }
+
+    fn notify_monitor(&self) {
+        let (lock, cvar) = &*self.monitor_signal;
+        if let Ok(mut g) = lock.lock() {
+            *g = g.wrapping_add(1);
+            cvar.notify_all();
         }
     }
 
@@ -559,6 +569,7 @@ impl Charger {
         if !suspend && was_active {
             *self.last_resume.lock().unwrap() = Some(Instant::now());
         }
+        self.notify_monitor();
     }
 
     fn set_charge_limit_state(&self, value: &str) {
@@ -577,6 +588,7 @@ impl Charger {
             *self.last_resume.lock().unwrap() = None;
             let capacity = read_int_node("/sys/class/power_supply/battery/capacity");
             if capacity < 0 {
+                self.notify_monitor();
                 return;
             }
             let suspend = self.charge_limit_target().is_some_and(|lim| capacity >= lim);
@@ -588,6 +600,7 @@ impl Charger {
                 *self.last_resume.lock().unwrap() = Some(Instant::now());
             }
         }
+        self.notify_monitor();
     }
 
     fn should_suspend(&self, capacity: i32) -> bool {
@@ -638,6 +651,31 @@ impl Charger {
         }
         // Always reconcile sysfs state so kernel/ADSP resets on USB replug cannot bypass the limit.
         self.apply_charge_control_limit(should_suspend);
+    }
+
+    pub fn run_monitor_loop(&self) {
+        let (lock, cvar) = &*self.monitor_signal;
+        let mut gen = *lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if !self.charge_limit_switch_enabled() {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while *guard == gen && !self.charge_limit_switch_enabled() {
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                gen = *guard;
+                continue;
+            }
+            self.monitor_tick();
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard != gen {
+                gen = *guard;
+                continue;
+            }
+            let (guard, _) = cvar
+                .wait_timeout(guard, Duration::from_secs(2))
+                .unwrap_or_else(|e| e.into_inner());
+            gen = *guard;
+        }
     }
 
 
@@ -818,6 +856,7 @@ impl Clone for Charger {
             chg_up_limit_value: Arc::clone(&self.chg_up_limit_value),
             charge_limit_active: Arc::clone(&self.charge_limit_active),
             last_resume: Arc::clone(&self.last_resume),
+            monitor_signal: Arc::clone(&self.monitor_signal),
         }
     }
 }
