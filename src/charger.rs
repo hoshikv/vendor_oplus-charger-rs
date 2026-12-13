@@ -238,7 +238,58 @@ impl Charger {
         }
     }
 
+    fn get_pd_verified(&self) -> i32 {
+        read_int_any(&[
+            "/sys/class/qcom-battery/pd_verifed",
+            "/sys/class/qcom-battery/pd_verified",
+        ])
+    }
+
+    /// On marble (SM7475), `qcom-battery/apdo_max` and `power_max` can remain non-zero
+    /// (e.g. 33) even on a plain PC USB / SDP port or standard 5V charger where
+    /// `quick_charge_type == 0`, `pd_verifed == 0`, and `fastchg_mode == 0`.
+    /// Ignore stale APDO/power_max unless a real fast-charge/PD/PPS handshake is active.
+    fn is_stale_apdo_port(&self) -> bool {
+        if self.get_usb_online() == 0 {
+            return true;
+        }
+        if self.get_fastchg_mode() != 0
+            || self.get_sport_mode() != 0
+            || self.get_pd_verified() != 0
+        {
+            return false;
+        }
+        let qct = self.get_quick_charge_type();
+        let qct_num: i32 = qct.trim().parse().unwrap_or(-1);
+        if qct_num > 0 {
+            return false;
+        }
+        let qct_lower = qct.to_lowercase();
+        if qct_lower.contains("super")
+            || qct_lower.contains("turbo")
+            || qct_lower.contains("flash")
+            || qct_lower.contains("fast")
+            || qct_lower.contains("pd")
+            || qct_lower.contains("pps")
+        {
+            return false;
+        }
+        let usb_real = self.get_usb_real_type();
+        if Self::is_data_port_usb_type(&usb_real) {
+            return true;
+        }
+        let ul = usb_real.to_lowercase();
+        if ul.contains("pd") || ul.contains("pps") || ul.contains("hvdcp") || ul.contains("qc") {
+            return false;
+        }
+        // Standard non-PD/non-QC adapter (e.g. DCP/Unknown) with quick_charge_type == 0
+        qct_num == 0
+    }
+
     fn get_apdo_power_w(&self) -> i32 {
+        if self.is_stale_apdo_port() {
+            return 0;
+        }
         read_positive_int_any(&[
             "/sys/class/qcom-battery/apdo_max",
             "/sys/class/power_supply/usb/apdo_max",
@@ -246,6 +297,9 @@ impl Charger {
     }
 
     fn get_adapter_power_w(&self) -> i32 {
+        if self.is_stale_apdo_port() {
+            return 0;
+        }
         read_positive_int_any(&[
             "/sys/class/qcom-battery/apdo_max",
             "/sys/class/qcom-battery/power_max",
